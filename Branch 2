@@ -1,0 +1,376 @@
+"""Account Evidence Library — research engine CLI.
+
+Takes an account name, runs the evidence-library instruction against the
+Claude API (with web search), and writes the resulting dossier to disk.
+
+Design principles, inherited from the instruction this wraps:
+  * ORGANIZE, DON'T ADJUDICATE — the engine surfaces evidence; the seller judges.
+  * Signals are fit evidence, never proof of pain.
+  * Thin evidence stays thin; no padding, no invented numbers.
+
+Usage:
+    python account_research.py "Alaska Air Group"
+    python account_research.py --quick-scan "Cincinnati Financial"
+    export ANTHROPIC_API_KEY=...   # required for research runs
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+INSTRUCTION_PATH = Path(__file__).parent / "instruction.md"
+OUTPUT_DIR = Path(__file__).parent / "dossiers"
+DEFAULT_MODEL = os.environ.get("RESEARCH_MODEL", "claude-sonnet-4-6")
+MAX_TOKENS = 16000
+
+
+def load_instruction() -> str:
+    """Load the evidence-library instruction that governs every run."""
+    if not INSTRUCTION_PATH.exists():
+        raise FileNotFoundError(
+            f"Missing {INSTRUCTION_PATH.name} — the instruction is the engine; "
+            "the script is only the harness."
+        )
+    return INSTRUCTION_PATH.read_text(encoding="utf-8")
+
+
+def build_user_prompt(account: str, quick_scan: bool = False) -> str:
+    """Format the account name per the instruction's input-handling contract."""
+    account = account.strip()
+    if not account:
+        raise ValueError("Account name is empty.")
+    return f"QUICK SCAN: {account}" if quick_scan else account
+
+
+def slugify(account: str) -> str:
+    """Filesystem-safe slug for dossier filenames."""
+    return re.sub(r"[^a-z0-9]+", "-", account.lower()).strip("-")
+
+
+def run_research(account: str, quick_scan: bool = False, model: str = DEFAULT_MODEL) -> str:
+    """Execute one research run and return the dossier text.
+
+    Imports the SDK lazily so scoring and tests run without it installed.
+    """
+    import anthropic  # deferred: only research runs need the API
+
+    client = anthropic.Anthropic()  # reads ANTHROPIC_API_KEY from the environment
+    response = client.messages.create(
+        model=model,
+        max_tokens=MAX_TOKENS,
+        system=load_instruction(),
+        tools=[{"type": "web_search_20250305", "name": "web_search"}],
+        messages=[{"role": "user", "content": build_user_prompt(account, quick_scan)}],
+    )
+    return "\n".join(block.text for block in response.content if block.type == "text")
+
+
+# --------------------------------------------------------------------------
+# Hiring-signal scoring
+# --------------------------------------------------------------------------
+
+# Weights sum to 100. AI-codegen tool mentions carry the most weight: a posting
+# that names Copilot or Cursor is direct evidence the org ships AI-assisted
+# code, which is the strongest public fit signal for an AI code-review sale.
+WEIGHT_AI_TOOLS = 45
+WEIGHT_OPEN_ROLES = 30
+WEIGHT_BLOG = 25
+ROLES_CAP = 10          # open eng roles at/above this earn full role weight
+BLOG_POSTS_CAP = 4      # posts in the last 90 days at/above this earn full weight
+TIERS = ((70, "PRIORITIZE"), (40, "DEVELOP"), (0, "MONITOR"))
+GROWTH_BONUS_MAX = 10   # bonus when open roles are large relative to team size
+PRESSURE_FULL = 0.2     # open roles at 20%+ of eng headcount earns the full bonus
+
+
+@dataclass(frozen=True)
+class HiringSignals:
+    """Public hiring/engineering signals for one target account.
+
+    All fields are observable from careers pages and eng blogs — no internal
+    or inferred data. Absence of a signal is a thin spot, not a disqualifier.
+    """
+
+    account: str
+    open_eng_roles: int = 0
+    ai_tool_mentions: tuple[str, ...] = field(default_factory=tuple)  # e.g. ("copilot",)
+    eng_blog_posts_90d: int = 0
+    eng_headcount: int | None = None  # total engineers, enables growth normalization
+
+
+def score_hiring_signals(signals: HiringSignals) -> tuple[int, str]:
+    """Score an account 0–100 on hiring signals; return (score, rationale).
+
+    Scoring: AI-codegen tool mentions in postings (45) — any mention earns
+    two-thirds, two or more distinct tools earn full weight; open engineering
+    roles (30), scaled linearly to a cap of ROLES_CAP; recent eng-blog
+    activity (25), scaled to BLOG_POSTS_CAP. When eng_headcount is known and
+    positive, a growth bonus (up to GROWTH_BONUS_MAX) rewards role pressure —
+    open roles relative to team size — reaching full value at PRESSURE_FULL.
+    The total is capped at 100. The tier maps score to the triage vocabulary
+    (PRIORITIZE / DEVELOP / MONITOR).
+
+    The boundary, always stated: signals indicate fit likelihood, never
+    evidenced pain — qualification happens in discovery, not in this function.
+    """
+    tools = tuple(dict.fromkeys(t.lower() for t in signals.ai_tool_mentions))
+    if len(tools) >= 2:
+        tool_pts = WEIGHT_AI_TOOLS
+    elif len(tools) == 1:
+        tool_pts = round(WEIGHT_AI_TOOLS * 2 / 3)
+    else:
+        tool_pts = 0
+    role_pts = round(WEIGHT_OPEN_ROLES * min(signals.open_eng_roles, ROLES_CAP) / ROLES_CAP)
+    blog_pts = round(WEIGHT_BLOG * min(signals.eng_blog_posts_90d, BLOG_POSTS_CAP) / BLOG_POSTS_CAP)
+
+    growth_pts = 0
+    if signals.eng_headcount and signals.eng_headcount > 0:
+        pressure = signals.open_eng_roles / signals.eng_headcount
+        growth_pts = round(GROWTH_BONUS_MAX * min(pressure / PRESSURE_FULL, 1.0))
+
+    score = min(100, tool_pts + role_pts + blog_pts + growth_pts)
+    tier = next(label for floor, label in TIERS if score >= floor)
+
+    parts = []
+    if tools:
+        parts.append(f"postings name {', '.join(tools)} (+{tool_pts}) — direct AI-codegen adoption evidence")
+    else:
+        parts.append("no AI tool named in postings (+0) — thin spot, not absence")
+    parts.append(f"{signals.open_eng_roles} open eng roles (+{role_pts})")
+    parts.append(f"{signals.eng_blog_posts_90d} eng-blog posts in 90d (+{blog_pts})")
+    if growth_pts:
+        parts.append(
+            f"role pressure {signals.open_eng_roles}/{signals.eng_headcount} eng (+{growth_pts}) — hiring outpacing team size"
+        )
+
+    rationale = (
+        f"{signals.account}: {score}/100 → {tier}. "
+        + "; ".join(parts)
+        + ". Signals indicate fit likelihood, not evidenced pain — qualify in discovery."
+    )
+    return score, rationale
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run the Account Evidence Library on a target.")
+    parser.add_argument("account", help="Account name, e.g. 'Alaska Air Group'")
+    parser.add_argument("--quick-scan", action="store_true", help="Capped triage pass only")
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    args = parser.parse_args(argv)
+
+    dossier = run_research(args.account, quick_scan=args.quick_scan, model=args.model)
+    OUTPUT_DIR.mkdir(exist_ok=True)
+    suffix = "-quickscan" if args.quick_scan else ""
+    out_path = OUTPUT_DIR / f"{slugify(args.account)}{suffix}.md"
+    out_path.write_text(dossier, encoding="utf-8")
+    print(f"Wrote {out_path}")
+    return 0
+"""Batch-score accounts from a CSV of hand-gathered hiring signals.
+
+CSV columns: account, open_eng_roles, tools (semicolon-separated),
+eng_blog_posts_90d, eng_headcount (optional). Rows that fail to parse are reported, never silently
+dropped — thin evidence stays thin, stated.
+
+Usage:
+    python batch_score.py targets.csv
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import sys
+
+from account_research import HiringSignals, score_hiring_signals
+
+
+def parse_row(row: dict[str, str], line_num: int) -> HiringSignals:
+    """Build one HiringSignals record from a CSV row; raise ValueError with context."""
+    try:
+        tools = tuple(t.strip() for t in row.get("tools", "").split(";") if t.strip())
+        return HiringSignals(
+            account=row["account"].strip(),
+            open_eng_roles=int(row.get("open_eng_roles", 0) or 0),
+            ai_tool_mentions=tools,
+            eng_blog_posts_90d=int(row.get("eng_blog_posts_90d", 0) or 0),
+            eng_headcount=int(row["eng_headcount"]) if row.get("eng_headcount", "").strip() else None,
+        )
+    except (KeyError, ValueError) as exc:
+        raise ValueError(f"line {line_num}: {exc}") from exc
+
+
+def load_rows(path: str) -> tuple[list[HiringSignals], list[str]]:
+    """Parse the CSV. Returns (records, skipped) — skipped rows carry their reason."""
+    records: list[HiringSignals] = []
+    skipped: list[str] = []
+    with open(path, newline="", encoding="utf-8") as f:
+        for line_num, row in enumerate(csv.DictReader(f), start=2):
+            try:
+                records.append(parse_row(row, line_num))
+            except ValueError as exc:
+                skipped.append(str(exc))
+    return records, skipped
+
+
+def score_file(path: str) -> tuple[list[tuple[str, int, str]], list[str]]:
+    """Score every parseable row; return (results best-first, skipped reasons)."""
+    records, skipped = load_rows(path)
+    results = [(sig.account, *score_hiring_signals(sig)) for sig in records]
+    results.sort(key=lambda r: r[1], reverse=True)
+    return results, skipped
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Score a CSV of target accounts.")
+    parser.add_argument("csv_path", help="CSV with columns: account, open_eng_roles, tools, eng_blog_posts_90d[, eng_headcount]")
+    args = parser.parse_args(argv)
+
+    results, skipped = score_file(args.csv_path)
+    for account, score, rationale in results:
+        print(f"{score:>3}  {account}\n     {rationale}")
+    if skipped:
+        print(f"\nSkipped {len(skipped)} row(s):", file=sys.stderr)
+        for reason in skipped:
+            print(f"  {reason}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+"""Tests for score_hiring_signals — pure function, no API required."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from account_research import HiringSignals, score_hiring_signals
+
+
+def test_strong_account_prioritized():
+    score, rationale = score_hiring_signals(
+        HiringSignals("Acme", open_eng_roles=12, ai_tool_mentions=("Copilot", "Cursor"), eng_blog_posts_90d=5)
+    )
+    assert score == 100
+    assert "PRIORITIZE" in rationale
+    assert "copilot, cursor" in rationale
+
+
+def test_single_tool_earns_partial_weight():
+    score, _ = score_hiring_signals(HiringSignals("Acme", ai_tool_mentions=("Cursor",)))
+    assert score == 30  # two-thirds of 45, rounded
+
+
+def test_duplicate_tools_not_double_counted():
+    score_dup, _ = score_hiring_signals(HiringSignals("Acme", ai_tool_mentions=("Cursor", "cursor")))
+    score_one, _ = score_hiring_signals(HiringSignals("Acme", ai_tool_mentions=("cursor",)))
+    assert score_dup == score_one
+
+
+def test_caps_apply():
+    capped, _ = score_hiring_signals(HiringSignals("Acme", open_eng_roles=50, eng_blog_posts_90d=40))
+    at_cap, _ = score_hiring_signals(HiringSignals("Acme", open_eng_roles=10, eng_blog_posts_90d=4))
+    assert capped == at_cap == 55  # 30 + 25, no tools
+
+
+def test_empty_signals_monitor_with_boundary_language():
+    score, rationale = score_hiring_signals(HiringSignals("Acme"))
+    assert score == 0
+    assert "MONITOR" in rationale
+    assert "thin spot" in rationale
+    assert "qualify in discovery" in rationale
+
+
+def test_growth_bonus_rewards_role_pressure():
+    boosted, rationale = score_hiring_signals(
+        HiringSignals("Acme", open_eng_roles=10, eng_headcount=25)
+    )
+    flat, _ = score_hiring_signals(HiringSignals("Acme", open_eng_roles=10))
+    assert boosted > flat
+    assert "role pressure" in rationale
+
+
+def test_zero_headcount_is_safe_and_earns_no_bonus():
+    score, rationale = score_hiring_signals(
+        HiringSignals("Acme", open_eng_roles=10, eng_headcount=0)
+    )
+    flat, _ = score_hiring_signals(HiringSignals("Acme", open_eng_roles=10))
+    assert score == flat
+    assert "role pressure" not in rationale
+
+
+def test_score_never_exceeds_100():
+    score, _ = score_hiring_signals(
+        HiringSignals(
+            "Acme",
+            open_eng_roles=50,
+            ai_tool_mentions=("Copilot", "Cursor"),
+            eng_blog_posts_90d=9,
+            eng_headcount=10,
+        )
+    )
+    assert score == 100
+if __name__ == "__main__":
+    sys.exit(main())"""Tests for batch_score — CSV parsing, ordering, and skip reporting."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from batch_score import load_rows, score_file
+
+CSV = """account,open_eng_roles,tools,eng_blog_posts_90d
+Acme,12,Copilot;Cursor,5
+Globex,3,,1
+BadRow,not-a-number,,0
+Initech,0,cursor,0
+"""
+
+
+def _write(tmp_path, text):
+    p = tmp_path / "targets.csv"
+    p.write_text(text, encoding="utf-8")
+    return str(p)
+
+
+def test_results_sorted_best_first(tmp_path):
+    results, _ = score_file(_write(tmp_path, CSV))
+    scores = [score for _, score, _ in results]
+    assert scores == sorted(scores, reverse=True)
+    assert results[0][0] == "Acme"
+
+
+def test_empty_tools_column_scores_zero_tools(tmp_path):
+    records, _ = load_rows(_write(tmp_path, CSV))
+    globex = next(r for r in records if r.account == "Globex")
+    assert globex.ai_tool_mentions == ()  # "" must not register as a tool
+
+
+def test_bad_rows_reported_not_swallowed(tmp_path):
+    records, skipped = load_rows(_write(tmp_path, CSV))
+    assert len(records) == 3
+    assert len(skipped) == 1
+    assert "line 4" in skipped[0]
+
+
+def test_headcount_column_parses_when_present(tmp_path):
+    csv_text = (
+        "account,open_eng_roles,tools,eng_blog_posts_90d,eng_headcount\n"
+        "Acme,10,,0,25\n"
+        "Globex,3,,1,\n"
+    )
+    records, skipped = load_rows(_write(tmp_path, csv_text))
+    assert not skipped
+    acme = next(r for r in records if r.account == "Acme")
+    globex = next(r for r in records if r.account == "Globex")
+    assert acme.eng_headcount == 25
+    assert globex.eng_headcount is None
